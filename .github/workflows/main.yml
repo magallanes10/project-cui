@@ -13,6 +13,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
 
+    env:
+      # Fixed subdomain -> https://project-cui.loca.lt
+      LT_SUBDOMAIN: project-cui
+      APP_PORT: 3300
+
     steps:
       # ==========================================
       # CHECKOUT
@@ -80,13 +85,15 @@ jobs:
             bun \
             typescript \
             tsx \
-            nodemon
+            nodemon \
+            localtunnel
 
           node --version
           npm --version
           opencode --version
           bun --version
           pnpm --version
+          lt --version
 
       # ==========================================
       # PYTHON
@@ -222,12 +229,10 @@ jobs:
           fi
 
       # ==========================================
-      # APP + NGROK TUNNEL
+      # APP + LOCALTUNNEL TUNNEL
       # ==========================================
 
       - name: Start Project on Port 3300
-        env:
-          PORT: 3300
         run: |
           if [ ! -f package.json ]; then
             echo "Cannot run npm start: package.json missing."
@@ -240,7 +245,7 @@ jobs:
           READY=0
 
           for i in {1..30}; do
-            if curl -fsS http://127.0.0.1:3300/api/status -o /dev/null 2>&1 || curl -fsS http://127.0.0.1:3300/ -o /dev/null; then
+            if curl -fsS http://127.0.0.1:${APP_PORT}/api/status -o /dev/null 2>&1 || curl -fsS http://127.0.0.1:${APP_PORT}/ -o /dev/null; then
               READY=1
               break
             fi
@@ -258,48 +263,78 @@ jobs:
             exit 1
           fi
 
-      - name: Install ngrok
+      - name: Start localtunnel
+        id: tunnel
         run: |
-          curl -sSL https://ngrok-agent.s3.amazonaws.com/ngrok.asc \
-            | sudo tee /etc/apt/trusted.gpg.d/ngrok.asc >/dev/null
-          echo "deb https://ngrok-agent.s3.amazonaws.com buster main" \
-            | sudo tee /etc/apt/sources.list.d/ngrok.list
-          sudo apt-get update && sudo apt-get install -y ngrok
+          # Fixed subdomain from job env -> https://project-cui.loca.lt
+          echo "Requested subdomain: $LT_SUBDOMAIN"
 
-      - name: Start ngrok Tunnel
-        env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
-          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
-        run: |
-          if [ -z "$NGROK_AUTHTOKEN" ] || [ -z "$NGROK_DOMAIN" ]; then
-            echo "NGROK_AUTHTOKEN or NGROK_DOMAIN secret is missing."
+          nohup lt --port ${APP_PORT} \
+            --local-host 127.0.0.1 \
+            --subdomain "$LT_SUBDOMAIN" \
+            > tunnel.log 2>&1 &
+          echo $! > tunnel.pid
+
+          # Parse the URL localtunnel actually assigned (it may fall back
+          # to a random one if the requested subdomain is taken).
+          URL=""
+          for i in {1..60}; do
+            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log | head -n1 || true)
+            if [ -n "$URL" ]; then
+              break
+            fi
+
+            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
+              echo "localtunnel exited early:"
+              cat tunnel.log
+              exit 1
+            fi
+
+            sleep 1
+          done
+
+          if [ -z "$URL" ]; then
+            echo "Could not determine localtunnel URL. Log:"
+            cat tunnel.log
             exit 1
           fi
 
-          ngrok config add-authtoken "$NGROK_AUTHTOKEN"
-          nohup ngrok http 3300 --url="$NGROK_DOMAIN" --log=stdout > tunnel.log 2>&1 &
-          echo $! > tunnel.pid
+          EXPECTED="https://${LT_SUBDOMAIN}.loca.lt"
+          if [ "$URL" != "$EXPECTED" ]; then
+            echo "WARNING: requested $EXPECTED but got $URL"
+            echo "(subdomain was likely already in use)"
+          fi
+
+          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+          echo "tunnel_url=$URL" >> "$GITHUB_OUTPUT"
+          echo "localtunnel URL: $URL"
 
       - name: Display Public URL
-        env:
-          NGROK_DOMAIN: ${{ secrets.NGROK_DOMAIN }}
         run: |
+          echo "=================================="
+          echo "CC PROJECT CLOUD ENVIRONMENT"
+          echo "=================================="
+          echo "PUBLIC URL: $TUNNEL_URL"
+          echo "EXPECTED:   https://${LT_SUBDOMAIN}.loca.lt"
+          echo "PORT:       ${APP_PORT}"
+          echo "TUNNEL:     LOCALTUNNEL"
+          echo "OPENCODE:   INSTALLED"
+          echo "GEODE SDK:  INSTALLED"
+          echo "ANDROID NDK: INSTALLED"
+          echo "=================================="
+
+          # Public reachability probe. The header bypasses localtunnel's
+          # first-visit interstitial page.
           for i in {1..30}; do
-            if curl -fsS "https://$NGROK_DOMAIN/api/status" -o /dev/null 2>&1 || curl -fsS "https://$NGROK_DOMAIN/" -o /dev/null 2>&1; then
+            if curl -fsS -H "bypass-tunnel-reminder: true" \
+                "$TUNNEL_URL/api/status" -o /dev/null 2>&1 || \
+               curl -fsS -H "bypass-tunnel-reminder: true" \
+                "$TUNNEL_URL/" -o /dev/null 2>&1; then
+              echo "Public URL is reachable."
               break
             fi
             sleep 2
           done
-
-          echo "=================================="
-          echo "CC PROJECT CLOUD ENVIRONMENT"
-          echo "=================================="
-          echo "PUBLIC URL: https://$NGROK_DOMAIN"
-          echo "PORT: 3300"
-          echo "OPENCODE: INSTALLED"
-          echo "GEODE SDK: INSTALLED"
-          echo "ANDROID NDK: INSTALLED"
-          echo "=================================="
 
       # ==========================================
       # FIVE HOUR SESSION
@@ -347,4 +382,3 @@ jobs:
             --ref "$GITHUB_REF_NAME"
 
           echo "Next session triggered."
-          
