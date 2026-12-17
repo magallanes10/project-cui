@@ -14,17 +14,65 @@ jobs:
     timeout-minutes: 350
 
     env:
-      # Fixed subdomain -> https://project-cui.loca.lt
       LT_SUBDOMAIN: project-cui
       APP_PORT: 3300
 
     steps:
+      # ==========================================
+      # RANDOM MACHINE IDENTITY
+      # ==========================================
+
+      - name: Randomize Machine Identity
+        id: rand
+        run: |
+          RAND_HOST="node-$(openssl rand -hex 4)"
+          RAND_IP="10.$(shuf -i 0-255 -n1).$(shuf -i 0-255 -n1).$(shuf -i 1-254 -n1)"
+          RAND_MAC=$(printf '02:%02x:%02x:%02x:%02x:%02x' \
+            $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) \
+            $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
+          RAND_SEED=$(openssl rand -hex 16)
+
+          echo "RAND_HOST=$RAND_HOST" >> "$GITHUB_ENV"
+          echo "RAND_IP=$RAND_IP"     >> "$GITHUB_ENV"
+          echo "RAND_MAC=$RAND_MAC"   >> "$GITHUB_ENV"
+          echo "RAND_SEED=$RAND_SEED" >> "$GITHUB_ENV"
+
+          sudo hostnamectl set-hostname "$RAND_HOST" 2>/dev/null || \
+            sudo hostname "$RAND_HOST" 2>/dev/null || true
+
+          IFACE=$(ip -o link show | awk -F': ' '{print $2}' | grep -E '^(eth|ens|enp)' | head -n1)
+          if [ -n "$IFACE" ]; then
+            sudo ip link set dev "$IFACE" down 2>/dev/null || true
+            sudo ip link set dev "$IFACE" address "$RAND_MAC" 2>/dev/null || true
+            sudo ip link set dev "$IFACE" up 2>/dev/null || true
+          fi
+
+          echo "Machine identity: $RAND_HOST / $RAND_IP / $RAND_MAC"
+
       # ==========================================
       # CHECKOUT
       # ==========================================
 
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ==========================================
+      # WIPE ANY LEFTOVER CACHES ON THE RUNNER
+      # ==========================================
+
+      - name: Clear Local Caches (fresh machine)
+        run: |
+          rm -rf "$HOME/.npm" "$HOME/.cache" "$HOME/.cargo" \
+                 "$HOME/.rustup" "$HOME/.gradle" "$HOME/.android" \
+                 "$HOME/.local/lib/python"*"/site-packages/__pycache__" 2>/dev/null || true
+
+          # Ensure pip/npm will not use shared cache
+          echo "PIP_NO_CACHE_DIR=1" >> "$GITHUB_ENV"
+          echo "npm_config_cache=/tmp/.npm-cache" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "CPM_SOURCE_CACHE=$GITHUB_WORKSPACE/cpm-cache" >> "$GITHUB_ENV"
 
       # ==========================================
       # SYSTEM PACKAGES
@@ -33,60 +81,31 @@ jobs:
       - name: Install Linux Development Tools
         run: |
           sudo apt-get update
-
           sudo apt-get install -y \
-            build-essential \
-            clang \
-            clang-tools \
-            lld \
-            llvm \
-            cmake \
-            ninja-build \
-            make \
-            pkg-config \
-            git \
-            curl \
-            wget \
-            unzip \
-            zip \
-            p7zip-full \
-            xz-utils \
-            jq \
-            python3 \
-            python3-pip \
-            python3-venv \
-            python3-dev \
-            libssl-dev \
-            libcurl4-openssl-dev \
-            libgl1-mesa-dev \
-            libx11-dev \
-            libxext-dev \
-            libxrandr-dev \
-            libxi-dev \
-            libxinerama-dev \
-            libxcursor-dev \
-            libasound2-dev
+            build-essential clang clang-tools lld llvm \
+            cmake ninja-build make pkg-config \
+            git curl wget unzip zip p7zip-full xz-utils jq \
+            python3 python3-pip python3-venv python3-dev \
+            libssl-dev libcurl4-openssl-dev \
+            libgl1-mesa-dev libx11-dev libxext-dev \
+            libxrandr-dev libxi-dev libxinerama-dev \
+            libxcursor-dev libasound2-dev
 
       # ==========================================
-      # NODE.JS
+      # NODE.JS (no cache)
       # ==========================================
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          # cache intentionally NOT set
 
       - name: Install Node Packages
         run: |
-          npm install -g \
-            @opencode/cli \
-            pnpm \
-            yarn \
-            bun \
-            typescript \
-            tsx \
-            nodemon \
-            localtunnel
+          npm install -g --no-audit --no-fund \
+            @opencode/cli pnpm yarn bun \
+            typescript tsx nodemon localtunnel
 
           node --version
           npm --version
@@ -96,27 +115,24 @@ jobs:
           lt --version
 
       # ==========================================
-      # PYTHON
+      # PYTHON (no cache)
       # ==========================================
 
       - name: Setup Python Tools
         run: |
           python3 -m pip install --user --break-system-packages \
-            requests \
-            httpx \
-            aiohttp \
-            flask \
-            fastapi \
-            uvicorn \
-            numpy \
-            pillow
+            --no-cache-dir \
+            requests httpx aiohttp flask fastapi uvicorn numpy pillow
 
       # ==========================================
-      # RUST
+      # RUST (no toolchain cache)
       # ==========================================
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # no explicit cache action used
+          toolchain: stable
 
       - name: Install Cargo Tools
         run: |
@@ -135,7 +151,6 @@ jobs:
       - name: Install Android SDK and NDK
         run: |
           yes | sdkmanager --licenses || true
-
           sdkmanager \
             "platform-tools" \
             "platforms;android-35" \
@@ -146,7 +161,7 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # ==========================================
-      # GEODE CLI
+      # GEODE CLI + SDK (fresh each run)
       # ==========================================
 
       - name: Install Geode CLI
@@ -156,12 +171,13 @@ jobs:
 
       - name: Create Geode CI Profile
         run: |
-          mkdir -p "$HOME/gd"
           mkdir -p "$HOME/gd/geode/mods"
           geode profile add --name CI "$HOME/gd/GeometryDash.exe" win
 
       - name: Install Geode SDK
         run: |
+          # Fresh SDK install — no reuse from prior runs
+          rm -rf "$GITHUB_WORKSPACE/.geode-sdk" "$GITHUB_WORKSPACE/cpm-cache"
           mkdir -p "$GITHUB_WORKSPACE/.geode-sdk"
 
           geode sdk install "$GITHUB_WORKSPACE/.geode-sdk"
@@ -170,38 +186,38 @@ jobs:
           echo "CPM_SOURCE_CACHE=$GITHUB_WORKSPACE/cpm-cache" >> "$GITHUB_ENV"
 
       # ==========================================
-      # GEODE PLATFORM TOOLCHAINS
+      # GEODE PLATFORM TOOLCHAINS (fresh)
       # ==========================================
 
       - name: Install Geode Linux Cross-Compilation Tools
-        run: |
-          geode sdk install-linux
+        run: geode sdk install-linux
 
       - name: Install Geode Platform Binaries
         run: |
           for PLATFORM in android32 android64 win mac ios; do
             echo "Installing Geode binaries: $PLATFORM"
-
-            geode sdk install-binaries \
-              --platform "$PLATFORM" || {
-                echo "WARNING: Could not install $PLATFORM binaries"
-              }
+            geode sdk install-binaries --platform "$PLATFORM" || \
+              echo "WARNING: Could not install $PLATFORM binaries"
           done
 
       # ==========================================
-      # BUILD ENVIRONMENT CHECK
+      # ENV CHECK
       # ==========================================
 
       - name: Verify Development Environment
         run: |
-          echo "===== DEVELOPMENT TOOLS ====="
+          echo "===== MACHINE IDENTITY ====="
+          echo "HOST: $RAND_HOST"
+          echo "IP:   $RAND_IP"
+          echo "MAC:  $RAND_MAC"
+          echo "SEED: $RAND_SEED"
 
+          echo "===== TOOLS ====="
           node --version
           npm --version
           python3 --version
           rustc --version
           cargo --version
-
           clang --version
           cmake --version
           ninja --version
@@ -217,19 +233,19 @@ jobs:
           ls "$ANDROID_NDK_ROOT"
 
       # ==========================================
-      # PROJECT DEPENDENCIES
+      # PROJECT DEPENDENCIES (no cache)
       # ==========================================
 
       - name: Install Project Dependencies
         run: |
           if [ -f package.json ]; then
-            npm install
+            npm install --no-audit --no-fund
           else
             echo "No package.json found in repository root."
           fi
 
       # ==========================================
-      # APP + LOCALTUNNEL TUNNEL
+      # APP + LOCALTUNNEL
       # ==========================================
 
       - name: Start Project on Port 3300
@@ -243,30 +259,22 @@ jobs:
           echo $! > app.pid
 
           READY=0
-
           for i in {1..30}; do
-            if curl -fsS http://127.0.0.1:${APP_PORT}/api/status -o /dev/null 2>&1 || curl -fsS http://127.0.0.1:${APP_PORT}/ -o /dev/null; then
-              READY=1
-              break
+            if curl -fsS http://127.0.0.1:${APP_PORT}/api/status -o /dev/null 2>&1 || \
+               curl -fsS http://127.0.0.1:${APP_PORT}/ -o /dev/null; then
+              READY=1; break
             fi
-
             if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
-              cat app.log
-              exit 1
+              cat app.log; exit 1
             fi
-
             sleep 2
           done
 
-          if [ "$READY" != "1" ]; then
-            cat app.log
-            exit 1
-          fi
+          if [ "$READY" != "1" ]; then cat app.log; exit 1; fi
 
       - name: Start localtunnel
         id: tunnel
         run: |
-          # Fixed subdomain from job env -> https://project-cui.loca.lt
           echo "Requested subdomain: $LT_SUBDOMAIN"
 
           nohup lt --port ${APP_PORT} \
@@ -275,35 +283,20 @@ jobs:
             > tunnel.log 2>&1 &
           echo $! > tunnel.pid
 
-          # Parse the URL localtunnel actually assigned (it may fall back
-          # to a random one if the requested subdomain is taken).
           URL=""
           for i in {1..60}; do
             URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log | head -n1 || true)
-            if [ -n "$URL" ]; then
-              break
-            fi
-
+            [ -n "$URL" ] && break
             if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
-              echo "localtunnel exited early:"
-              cat tunnel.log
-              exit 1
+              cat tunnel.log; exit 1
             fi
-
             sleep 1
           done
 
-          if [ -z "$URL" ]; then
-            echo "Could not determine localtunnel URL. Log:"
-            cat tunnel.log
-            exit 1
-          fi
+          if [ -z "$URL" ]; then cat tunnel.log; exit 1; fi
 
           EXPECTED="https://${LT_SUBDOMAIN}.loca.lt"
-          if [ "$URL" != "$EXPECTED" ]; then
-            echo "WARNING: requested $EXPECTED but got $URL"
-            echo "(subdomain was likely already in use)"
-          fi
+          [ "$URL" != "$EXPECTED" ] && echo "WARNING: got $URL instead of $EXPECTED"
 
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           echo "tunnel_url=$URL" >> "$GITHUB_OUTPUT"
@@ -318,13 +311,14 @@ jobs:
           echo "EXPECTED:   https://${LT_SUBDOMAIN}.loca.lt"
           echo "PORT:       ${APP_PORT}"
           echo "TUNNEL:     LOCALTUNNEL"
+          echo "HOST:       $RAND_HOST"
+          echo "IP:         $RAND_IP"
+          echo "MAC:        $RAND_MAC"
           echo "OPENCODE:   INSTALLED"
           echo "GEODE SDK:  INSTALLED"
           echo "ANDROID NDK: INSTALLED"
           echo "=================================="
 
-          # Public reachability probe. The header bypasses localtunnel's
-          # first-visit interstitial page.
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
                 "$TUNNEL_URL/api/status" -o /dev/null 2>&1 || \
@@ -343,21 +337,17 @@ jobs:
       - name: Keep Environment Running
         run: |
           END=$((SECONDS + 17800))
-
           while [ "$SECONDS" -lt "$END" ]; do
             for NAME in app tunnel; do
               PID=$(cat "$NAME.pid")
-
               if ! kill -0 "$PID" 2>/dev/null; then
                 echo "$NAME stopped!"
                 cat "$NAME.log" || true
                 exit 1
               fi
             done
-
             sleep 20
           done
-
           echo "Five-hour session completed."
 
       # ==========================================
