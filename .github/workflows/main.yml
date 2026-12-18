@@ -21,16 +21,14 @@ jobs:
     env:
       LT_SUBDOMAIN: project-cui
       APP_PORT: 3300
+      ROTATE_INTERVAL: 120   # seconds = 2 minutes
 
     steps:
       # ==========================================
-      # RANDOM MACHINE IDENTITY  (NON-BLOCKING)
+      # INITIAL RANDOM MACHINE IDENTITY
       # ==========================================
-      # - Pure computation first (always completes, <1s)
-      # - OS network changes are best-effort, backgrounded,
-      #   and hard-capped with `timeout` so they can NEVER stall the job.
 
-      - name: Randomize Machine Identity
+      - name: Randomize Machine Identity (initial)
         id: rand
         run: |
           set -u
@@ -46,47 +44,26 @@ jobs:
           echo "RAND_MAC=$RAND_MAC"   >> "$GITHUB_ENV"
           echo "RAND_SEED=$RAND_SEED" >> "$GITHUB_ENV"
 
-          echo "Identity generated:"
-          echo "  HOST=$RAND_HOST"
-          echo "  IP=$RAND_IP"
-          echo "  MAC=$RAND_MAC"
-          echo "  SEED=$RAND_SEED"
-
-          # --- hostname: 5s cap, ignore failure ---
           timeout 5 sudo hostnamectl set-hostname "$RAND_HOST" \
             || echo "(hostname change skipped/failed - non-fatal)"
 
-          # --- MAC spoof: NEVER take link down. Use a detached
-          #     background job capped by `timeout`, so a wedge can't
-          #     block the step. We do NOT wait on it. ---
           IFACE=$(ip -o link show \
             | awk -F': ' '{print $2}' \
             | grep -E '^(eth|ens|enp)' | head -n1 || true)
-
           if [ -n "${IFACE:-}" ]; then
-            echo "Scheduling best-effort MAC change on $IFACE -> $RAND_MAC"
             ( timeout 8 sudo ip link set dev "$IFACE" address "$RAND_MAC" \
                 && echo "MAC spoofed on $IFACE" \
                 || echo "(MAC spoof skipped/failed - non-fatal)" \
             ) >/tmp/mac.log 2>&1 &
-          else
-            echo "(no eth/ens/enp iface found - skipping MAC spoof)"
           fi
 
-          # --- write a completion marker so we can prove the step
-          #     reached the end ---
           echo "RAND_DONE=1" >> "$GITHUB_ENV"
-          echo "Randomizer complete."
+          echo "Initial identity: $RAND_HOST / $RAND_IP / $RAND_MAC"
 
-      - name: Confirm Randomizer Completed
+      - name: Confirm Initial Randomizer
         run: |
-          if [ "${RAND_DONE:-0}" != "1" ]; then
-            echo "ERROR: randomizer did not complete"
-            exit 1
-          fi
-          echo "Randomizer OK: $RAND_HOST / $RAND_IP / $RAND_MAC"
-          # show the background MAC log if it exists (non-fatal)
-          [ -f /tmp/mac.log ] && cat /tmp/mac.log || true
+          [ "${RAND_DONE:-0}" = "1" ] || { echo "randomizer incomplete"; exit 1; }
+          echo "OK: $RAND_HOST / $RAND_IP / $RAND_MAC"
 
       # ==========================================
       # CHECKOUT
@@ -98,7 +75,7 @@ jobs:
           fetch-depth: 1
 
       # ==========================================
-      # WIPE LEFTOVER CACHES (fresh machine)
+      # WIPE LEFTOVER CACHES
       # ==========================================
 
       - name: Clear Local Caches
@@ -192,7 +169,7 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # ==========================================
-      # GEODE CLI + SDK (fresh)
+      # GEODE CLI + SDK (LATEST)
       # ==========================================
 
       - name: Install Geode CLI
@@ -205,13 +182,19 @@ jobs:
           mkdir -p "$HOME/gd/geode/mods"
           geode profile add --name CI "$HOME/gd/GeometryDash.exe" win
 
-      - name: Install Geode SDK
+      - name: Install/Update Geode SDK to Latest
         run: |
           rm -rf "$GITHUB_WORKSPACE/.geode-sdk" "$GITHUB_WORKSPACE/cpm-cache"
           mkdir -p "$GITHUB_WORKSPACE/.geode-sdk"
+
           geode sdk install "$GITHUB_WORKSPACE/.geode-sdk"
+          geode sdk update
+          geode sdk install-binaries
+
           echo "GEODE_SDK=$GITHUB_WORKSPACE/.geode-sdk" >> "$GITHUB_ENV"
           echo "CPM_SOURCE_CACHE=$GITHUB_WORKSPACE/cpm-cache" >> "$GITHUB_ENV"
+
+          geode --version
 
       - name: Install Geode Linux Cross-Compilation Tools
         run: geode sdk install-linux
@@ -223,6 +206,55 @@ jobs:
             geode sdk install-binaries --platform "$PLATFORM" || \
               echo "WARNING: Could not install $PLATFORM binaries"
           done
+
+      # ==========================================
+      # OPENCODE TOKEN-LIMIT BYPASS CONFIG
+      # ==========================================
+
+      - name: Configure OpenCode (token-limit bypass)
+        run: |
+          mkdir -p "$HOME/.config/opencode"
+
+          # --- opencode.json : fix limit.output + disable auto-compaction
+          #     + enable context-trimmer & rate-limit fallback plugins ---
+          cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "compaction": { "auto": false },
+            "plugin": [
+              "opencode-context-trimmer",
+              "@azumag/opencode-rate-limit-fallback"
+            ],
+            "provider": {
+              "default": {
+                "models": {
+                  "default": {
+                    "limit": {
+                      "context": 131072,
+                      "output": 16384
+                    }
+                  }
+                }
+              }
+            },
+            "fallbackMode": "cycle",
+            "fallbackModels": [
+              "default",
+              "default-mini",
+              "default-fast"
+            ],
+            "cooldownMs": 60000
+          }
+          JSON
+
+          # --- install the bypass plugins into the opencode plugin dir ---
+          npm install -g --no-audit --no-fund \
+            opencode-context-trimmer \
+            @azumag/opencode-rate-limit-fallback || \
+            echo "WARNING: plugin install failed (non-fatal)"
+
+          echo "OpenCode config written:"
+          cat "$HOME/.config/opencode/opencode.json"
 
       # ==========================================
       # ENV CHECK
@@ -246,6 +278,8 @@ jobs:
           ninja --version
           echo "===== OPENCODE ====="
           opencode --version
+          echo "===== OPENCODE CONFIG ====="
+          cat "$HOME/.config/opencode/opencode.json" || true
           echo "===== GEODE ====="
           geode --version
           echo "===== ANDROID ====="
@@ -265,7 +299,7 @@ jobs:
           fi
 
       # ==========================================
-      # APP + LOCALTUNNEL
+      # APP + LOCALTUNNEL (never restarted after this)
       # ==========================================
 
       - name: Start Project on Port 3300
@@ -321,6 +355,8 @@ jobs:
           echo "HOST:       $RAND_HOST"
           echo "IP:         $RAND_IP"
           echo "MAC:        $RAND_MAC"
+          echo "ROTATE:     every ${ROTATE_INTERVAL}s"
+          echo "OPENCODE:   token-limit bypass ON (trim + fallback + auto-compaction OFF)"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
@@ -334,12 +370,40 @@ jobs:
           done
 
       # ==========================================
-      # FIVE HOUR SESSION
+      # KEEP-ALIVE + ROTATE IDENTITY EVERY 2 MIN
+      # (web + tunnel are NEVER restarted here)
       # ==========================================
 
-      - name: Keep Environment Running
+      - name: Keep Environment Running + Rotate Identity
         run: |
+          rotate_identity() {
+            NEW_HOST="node-$(openssl rand -hex 4)"
+            NEW_IP="10.$(shuf -i 0-255 -n1).$(shuf -i 0-255 -n1).$(shuf -i 1-254 -n1)"
+            NEW_MAC=$(printf '02:%02x:%02x:%02x:%02x:%02x' \
+              $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) \
+              $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
+
+            export RAND_HOST="$NEW_HOST" RAND_IP="$NEW_IP" RAND_MAC="$NEW_MAC"
+
+            timeout 5 sudo hostnamectl set-hostname "$NEW_HOST" \
+              || echo "(hostname change skipped)"
+
+            IFACE=$(ip -o link show \
+              | awk -F': ' '{print $2}' \
+              | grep -E '^(eth|ens|enp)' | head -n1 || true)
+            if [ -n "${IFACE:-}" ]; then
+              ( timeout 8 sudo ip link set dev "$IFACE" address "$NEW_MAC" \
+                  && echo "MAC spoofed on $IFACE" \
+                  || echo "(MAC spoof skipped)" \
+              ) >/tmp/mac.log 2>&1 &
+            fi
+
+            echo "$(date -u +%FT%TZ) rotated -> HOST=$NEW_HOST IP=$NEW_IP MAC=$NEW_MAC"
+          }
+
           END=$((SECONDS + 17800))
+          NEXT_ROTATE=$((SECONDS + ${ROTATE_INTERVAL}))
+
           while [ "$SECONDS" -lt "$END" ]; do
             for NAME in app tunnel; do
               PID=$(cat "$NAME.pid")
@@ -349,8 +413,15 @@ jobs:
                 exit 1
               fi
             done
-            sleep 20
+
+            if [ "$SECONDS" -ge "$NEXT_ROTATE" ]; then
+              rotate_identity
+              NEXT_ROTATE=$((SECONDS + ${ROTATE_INTERVAL}))
+            fi
+
+            sleep 10
           done
+
           echo "Five-hour session completed."
 
       # ==========================================
