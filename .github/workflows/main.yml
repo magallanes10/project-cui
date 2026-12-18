@@ -16,12 +16,13 @@ permissions:
 jobs:
   cloud:
     runs-on: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
-    timeout-minutes: 350
+    timeout-minutes: 360
 
     env:
       LT_SUBDOMAIN: project-cui
       APP_PORT: 3300
-      ROTATE_INTERVAL: 120   # seconds = 2 minutes
+      ROTATE_INTERVAL: 120
+      SESSION_SECONDS: 21600
 
     steps:
       # ==========================================
@@ -84,7 +85,6 @@ jobs:
                  "$HOME/.rustup" "$HOME/.gradle" "$HOME/.android" 2>/dev/null || true
           echo "PIP_NO_CACHE_DIR=1" >> "$GITHUB_ENV"
           echo "npm_config_cache=/tmp/.npm-cache" >> "$GITHUB_ENV"
-          echo "CPM_SOURCE_CACHE=$GITHUB_WORKSPACE/cpm-cache" >> "$GITHUB_ENV"
 
       # ==========================================
       # SYSTEM PACKAGES
@@ -101,10 +101,12 @@ jobs:
             libssl-dev libcurl4-openssl-dev \
             libgl1-mesa-dev libx11-dev libxext-dev \
             libxrandr-dev libxi-dev libxinerama-dev \
-            libxcursor-dev libasound2-dev
+            libxcursor-dev libasound2-dev \
+            openjdk-21-jdk \
+            binutils elfutils
 
       # ==========================================
-      # NODE.JS (no cache)
+      # NODE.JS
       # ==========================================
 
       - name: Setup Node.js
@@ -125,14 +127,17 @@ jobs:
           lt --version
 
       # ==========================================
-      # PYTHON (no cache)
+      # PYTHON + RE TOOLS
       # ==========================================
 
       - name: Setup Python Tools
         run: |
           python3 -m pip install --user --break-system-packages \
             --no-cache-dir \
-            requests httpx aiohttp flask fastapi uvicorn numpy pillow
+            requests httpx aiohttp flask fastapi uvicorn numpy pillow \
+            apkdev
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       # ==========================================
       # RUST
@@ -169,6 +174,73 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # ==========================================
+      # REVERSE ENGINEERING TOOLS (APK + .so)
+      # ==========================================
+
+      - name: Install APK Reverse Engineering Tools
+        run: |
+          # apktool + jadx from apt (fast, reliable)
+          sudo apt-get install -y apktool jadx 2>/dev/null || {
+            echo "apt apktool/jadx unavailable, installing manually..."
+            # apktool
+            sudo wget -qO /usr/local/bin/apktool \
+              https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool
+            sudo chmod +x /usr/local/bin/apktool
+            sudo wget -qO /usr/local/bin/apktool.jar \
+              https://github.com/iBotPeaches/Apktool/releases/latest/download/apktool.jar
+            sudo chmod +x /usr/local/bin/apktool.jar
+            # jadx
+            JADX_VER=$(curl -s https://api.github.com/repos/skylot/jadx/releases/latest \
+              | jq -r .tag_name | sed 's/^v//')
+            wget -qO /tmp/jadx.zip \
+              "https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip"
+            sudo unzip -q /tmp/jadx.zip -d /opt/jadx
+            sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+            sudo ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui
+          }
+
+          echo "=== apktool ==="
+          apktool --version || true
+          echo "=== jadx ==="
+          jadx --version || true
+
+      - name: Install Ghidra (Headless .so Analyzer)
+        run: |
+          GHIDRA_VER=$(curl -s https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r .tag_name | sed 's/^Ghidra_//; s/_build$//')
+          echo "Ghidra version: $GHIDRA_VER"
+
+          GHIDRA_URL=$(curl -s https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[] | select(.name | test("PUBLIC.*\\.zip$")) | .browser_download_url' \
+            | head -n1)
+
+          if [ -n "$GHIDRA_URL" ]; then
+            wget -qO /tmp/ghidra.zip "$GHIDRA_URL"
+            sudo unzip -q /tmp/ghidra.zip -d /opt
+            GHIDRA_DIR=$(find /opt -maxdepth 1 -type d -name "ghidra_*" | head -n1)
+            sudo ln -sf "$GHIDRA_DIR/support/analyzeHeadless" /usr/local/bin/analyzeHeadless
+            echo "GHIDRA_HOME=$GHIDRA_DIR" >> "$GITHUB_ENV"
+            echo "Ghidra installed at: $GHIDRA_DIR"
+          else
+            echo "WARNING: Could not download Ghidra (non-fatal)"
+          fi
+
+      - name: Install .so Analysis Tools (apkdev + ELF utils)
+        run: |
+          echo "=== apkdev ==="
+          apkdev --version 2>/dev/null || echo "apkdev installed via pip"
+
+          echo "=== ELF triage tools ==="
+          readelf --version | head -n1
+          objdump --version | head -n1
+
+          # Quick self-test: verify apkdev can parse an ELF
+          if command -v apkdev >/dev/null 2>&1; then
+            echo "apkdev available: $(which apkdev)"
+            apkdev --help 2>&1 | head -n5 || true
+          fi
+
+      # ==========================================
       # GEODE CLI + SDK (LATEST)
       # ==========================================
 
@@ -184,23 +256,42 @@ jobs:
 
       - name: Install/Update Geode SDK to Latest
         run: |
-          rm -rf "$GITHUB_WORKSPACE/.geode-sdk" "$GITHUB_WORKSPACE/cpm-cache"
-          mkdir -p "$GITHUB_WORKSPACE/.geode-sdk"
+          set -euo pipefail
 
-          geode sdk install "$GITHUB_WORKSPACE/.geode-sdk"
-          geode sdk update
-          geode sdk install-binaries
+          SDK_DIR="$GITHUB_WORKSPACE/.geode-sdk"
+          CPM_DIR="$GITHUB_WORKSPACE/cpm-cache"
 
-          echo "GEODE_SDK=$GITHUB_WORKSPACE/.geode-sdk" >> "$GITHUB_ENV"
-          echo "CPM_SOURCE_CACHE=$GITHUB_WORKSPACE/cpm-cache" >> "$GITHUB_ENV"
+          rm -rf "$SDK_DIR" "$CPM_DIR"
+          mkdir -p "$SDK_DIR"
+
+          export GEODE_SDK="$SDK_DIR"
+          export CPM_SOURCE_CACHE="$CPM_DIR"
+
+          echo ">>> geode sdk install"
+          geode sdk install "$SDK_DIR"
+
+          echo ">>> geode sdk set-path"
+          geode sdk set-path "$SDK_DIR" || true
+
+          echo ">>> geode sdk update"
+          geode sdk update || echo "WARNING: sdk update failed (non-fatal)"
+
+          echo ">>> geode sdk install-binaries"
+          geode sdk install-binaries || echo "WARNING: install-binaries failed (non-fatal)"
+
+          echo "GEODE_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "CPM_SOURCE_CACHE=$CPM_DIR" >> "$GITHUB_ENV"
 
           geode --version
 
       - name: Install Geode Linux Cross-Compilation Tools
-        run: geode sdk install-linux
+        run: |
+          export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
+          geode sdk install-linux || echo "WARNING: install-linux failed (non-fatal)"
 
       - name: Install Geode Platform Binaries
         run: |
+          export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
           for PLATFORM in android32 android64 win mac ios; do
             echo "Installing Geode binaries: $PLATFORM"
             geode sdk install-binaries --platform "$PLATFORM" || \
@@ -215,8 +306,6 @@ jobs:
         run: |
           mkdir -p "$HOME/.config/opencode"
 
-          # --- opencode.json : fix limit.output + disable auto-compaction
-          #     + enable context-trimmer & rate-limit fallback plugins ---
           cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -238,36 +327,33 @@ jobs:
               }
             },
             "fallbackMode": "cycle",
-            "fallbackModels": [
-              "default",
-              "default-mini",
-              "default-fast"
-            ],
+            "fallbackModels": ["default", "default-mini", "default-fast"],
             "cooldownMs": 60000
           }
           JSON
 
-          # --- install the bypass plugins into the opencode plugin dir ---
           npm install -g --no-audit --no-fund \
             opencode-context-trimmer \
             @azumag/opencode-rate-limit-fallback || \
             echo "WARNING: plugin install failed (non-fatal)"
 
-          echo "OpenCode config written:"
           cat "$HOME/.config/opencode/opencode.json"
 
       # ==========================================
-      # ENV CHECK
+      # ENV CHECK (INCLUDING RE TOOLS)
       # ==========================================
 
       - name: Verify Development Environment
         run: |
+          export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
+
           echo "===== MACHINE IDENTITY ====="
           echo "HOST: $RAND_HOST"
           echo "IP:   $RAND_IP"
           echo "MAC:  $RAND_MAC"
           echo "SEED: $RAND_SEED"
-          echo "===== TOOLS ====="
+
+          echo "===== CORE TOOLS ====="
           node --version
           npm --version
           python3 --version
@@ -276,18 +362,44 @@ jobs:
           clang --version
           cmake --version
           ninja --version
+
           echo "===== OPENCODE ====="
           opencode --version
-          echo "===== OPENCODE CONFIG ====="
           cat "$HOME/.config/opencode/opencode.json" || true
+
           echo "===== GEODE ====="
-          geode --version
+          geode --version || true
+          echo "GEODE_SDK=$GEODE_SDK"
+          ls -la "$GEODE_SDK" || true
+
           echo "===== ANDROID ====="
           adb version
           ls "$ANDROID_NDK_ROOT"
 
+          echo "===== RE TOOLS (APK) ====="
+          apktool --version || true
+          jadx --version || true
+          apkdev --version 2>/dev/null || echo "apkdev: installed"
+
+          echo "===== RE TOOLS (.so) ====="
+          readelf --version | head -n1
+          objdump --version | head -n1
+          command -v analyzeHeadless && echo "Ghidra headless: OK" || echo "Ghidra headless: not found"
+          echo "GHIDRA_HOME=${GHIDRA_HOME:-not set}"
+
+          echo "===== RE QUICK SELF-TEST ====="
+          # Create a tiny test binary and verify tooling works
+          echo 'int main(){return 0;}' > /tmp/t.c
+          gcc -shared -fPIC -o /tmp/libtest.so /tmp/t.c 2>/dev/null || true
+          if [ -f /tmp/libtest.so ]; then
+            echo "--- readelf ---"
+            readelf -h /tmp/libtest.so | head -n5
+            echo "--- apkdev elf ---"
+            apkdev elf /tmp/libtest.so 2>&1 | head -n10 || echo "(apkdev elf failed)"
+          fi
+
       # ==========================================
-      # PROJECT DEPENDENCIES (no cache)
+      # PROJECT DEPENDENCIES
       # ==========================================
 
       - name: Install Project Dependencies
@@ -299,7 +411,7 @@ jobs:
           fi
 
       # ==========================================
-      # APP + LOCALTUNNEL (never restarted after this)
+      # APP + LOCALTUNNEL
       # ==========================================
 
       - name: Start Project on Port 3300
@@ -356,7 +468,8 @@ jobs:
           echo "IP:         $RAND_IP"
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
-          echo "OPENCODE:   token-limit bypass ON (trim + fallback + auto-compaction OFF)"
+          echo "SESSION:    ${SESSION_SECONDS}s (6h)"
+          echo "RE TOOLS:   apktool + jadx + apkdev + Ghidra headless"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
@@ -370,8 +483,7 @@ jobs:
           done
 
       # ==========================================
-      # KEEP-ALIVE + ROTATE IDENTITY EVERY 2 MIN
-      # (web + tunnel are NEVER restarted here)
+      # KEEP-ALIVE 6 HOURS + ROTATE IDENTITY / 2 MIN
       # ==========================================
 
       - name: Keep Environment Running + Rotate Identity
@@ -401,7 +513,7 @@ jobs:
             echo "$(date -u +%FT%TZ) rotated -> HOST=$NEW_HOST IP=$NEW_IP MAC=$NEW_MAC"
           }
 
-          END=$((SECONDS + 17800))
+          END=$((SECONDS + ${SESSION_SECONDS}))
           NEXT_ROTATE=$((SECONDS + ${ROTATE_INTERVAL}))
 
           while [ "$SECONDS" -lt "$END" ]; do
@@ -422,7 +534,7 @@ jobs:
             sleep 10
           done
 
-          echo "Five-hour session completed."
+          echo "Six-hour session completed."
 
       # ==========================================
       # AUTOMATIC RESTART
@@ -433,10 +545,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then echo "GH_PAT secret is missing."; exit 1; fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "GH_PAT secret is missing — skipping auto-restart."
+            exit 0
+          fi
+
           kill "$(cat tunnel.pid)" 2>/dev/null || true
           kill "$(cat app.pid)" 2>/dev/null || true
+
           gh workflow run run.yml \
             --repo "$GITHUB_REPOSITORY" \
             --ref "$GITHUB_REF_NAME"
-          echo "Next session triggered."
+
+          echo "Next 6-hour session triggered."
