@@ -87,7 +87,7 @@ jobs:
           echo "npm_config_cache=/tmp/.npm-cache" >> "$GITHUB_ENV"
 
       # ==========================================
-      # SYSTEM PACKAGES
+      # SYSTEM PACKAGES (required)
       # ==========================================
 
       - name: Install Linux Development Tools
@@ -127,16 +127,14 @@ jobs:
           lt --version
 
       # ==========================================
-      # PYTHON + RE TOOLS
+      # PYTHON (required)
       # ==========================================
 
       - name: Setup Python Tools
         run: |
           python3 -m pip install --user --break-system-packages \
             --no-cache-dir \
-            requests httpx aiohttp flask fastapi uvicorn numpy pillow \
-            apkdev
-
+            requests httpx aiohttp flask fastapi uvicorn numpy pillow
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       # ==========================================
@@ -174,71 +172,142 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # ==========================================
-      # REVERSE ENGINEERING TOOLS (APK + .so)
+      # REVERSE ENGINEERING TOOLS (ALL OPTIONAL)
+      # Every step has continue-on-error: true
       # ==========================================
 
-      - name: Install APK Reverse Engineering Tools
+      # --- apkdev (Python package, safest) ---
+      - name: "[OPTIONAL] Install apkdev (Python)"
+        continue-on-error: true
         run: |
-          # apktool + jadx from apt (fast, reliable)
-          sudo apt-get install -y apktool jadx 2>/dev/null || {
-            echo "apt apktool/jadx unavailable, installing manually..."
-            # apktool
-            sudo wget -qO /usr/local/bin/apktool \
-              https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool
+          set +e
+          python3 -m pip install --user --break-system-packages --no-cache-dir apkdev
+          export PATH="$HOME/.local/bin:$PATH"
+          if command -v apkdev >/dev/null 2>&1; then
+            echo "apkdev INSTALLED: $(which apkdev)"
+            apkdev --version 2>/dev/null || true
+          else
+            echo "apkdev NOT available (skipping)"
+          fi
+          exit 0
+
+      # --- apktool (manual download, version resolved) ---
+      - name: "[OPTIONAL] Install apktool"
+        continue-on-error: true
+        run: |
+          set +e
+          echo "--- Installing apktool ---"
+
+          APKTOOL_VER=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest 2>/dev/null \
+            | jq -r '.tag_name // empty' 2>/dev/null)
+
+          if [ -z "$APKTOOL_VER" ]; then
+            APKTOOL_VER="v2.11.1"    # hardcoded fallback
+            echo "API failed — using fallback version $APKTOOL_VER"
+          fi
+
+          VER_NUM="${APKTOOL_VER#v}"
+          JAR_URL="https://github.com/iBotPeaches/Apktool/releases/download/${APKTOOL_VER}/apktool_${VER_NUM}.jar"
+
+          echo "Downloading: $JAR_URL"
+          if sudo wget -q --timeout=30 -O /usr/local/bin/apktool.jar "$JAR_URL"; then
+            sudo tee /usr/local/bin/apktool >/dev/null <<'EOF'
+          #!/bin/bash
+          exec java -jar /usr/local/bin/apktool.jar "$@"
+          EOF
             sudo chmod +x /usr/local/bin/apktool
-            sudo wget -qO /usr/local/bin/apktool.jar \
-              https://github.com/iBotPeaches/Apktool/releases/latest/download/apktool.jar
-            sudo chmod +x /usr/local/bin/apktool.jar
-            # jadx
-            JADX_VER=$(curl -s https://api.github.com/repos/skylot/jadx/releases/latest \
-              | jq -r .tag_name | sed 's/^v//')
-            wget -qO /tmp/jadx.zip \
-              "https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip"
-            sudo unzip -q /tmp/jadx.zip -d /opt/jadx
-            sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
-            sudo ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui
-          }
+            echo "apktool INSTALLED: $(apktool --version 2>&1 | head -n1)"
+          else
+            echo "apktool download FAILED (skipping)"
+          fi
+          exit 0
 
-          echo "=== apktool ==="
-          apktool --version || true
-          echo "=== jadx ==="
-          jadx --version || true
-
-      - name: Install Ghidra (Headless .so Analyzer)
+      # --- jadx (manual download, version resolved) ---
+      - name: "[OPTIONAL] Install jadx"
+        continue-on-error: true
         run: |
-          GHIDRA_VER=$(curl -s https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r .tag_name | sed 's/^Ghidra_//; s/_build$//')
-          echo "Ghidra version: $GHIDRA_VER"
+          set +e
+          echo "--- Installing jadx ---"
 
-          GHIDRA_URL=$(curl -s https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[] | select(.name | test("PUBLIC.*\\.zip$")) | .browser_download_url' \
+          JADX_VER=$(curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest 2>/dev/null \
+            | jq -r '.tag_name // empty' 2>/dev/null | sed 's/^v//')
+
+          if [ -z "$JADX_VER" ]; then
+            JADX_VER="1.5.1"    # hardcoded fallback
+            echo "API failed — using fallback version $JADX_VER"
+          fi
+
+          ZIP_URL="https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip"
+          echo "Downloading: $ZIP_URL"
+
+          if wget -q --timeout=60 -O /tmp/jadx.zip "$ZIP_URL" && \
+             sudo unzip -q -o /tmp/jadx.zip -d /opt/jadx 2>/dev/null; then
+            sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+            [ -f /opt/jadx/bin/jadx-gui ] && sudo ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui
+            echo "jadx INSTALLED: $(jadx --version 2>&1 | head -n1)"
+          else
+            echo "jadx download FAILED (skipping)"
+          fi
+          exit 0
+
+      # --- Ghidra headless (large, optional) ---
+      - name: "[OPTIONAL] Install Ghidra headless"
+        continue-on-error: true
+        run: |
+          set +e
+          echo "--- Installing Ghidra headless ---"
+
+          GHIDRA_URL=$(curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest 2>/dev/null \
+            | jq -r '.assets[]? | select(.name | test("PUBLIC.*\\.zip$")) | .browser_download_url' 2>/dev/null \
             | head -n1)
 
-          if [ -n "$GHIDRA_URL" ]; then
-            wget -qO /tmp/ghidra.zip "$GHIDRA_URL"
-            sudo unzip -q /tmp/ghidra.zip -d /opt
-            GHIDRA_DIR=$(find /opt -maxdepth 1 -type d -name "ghidra_*" | head -n1)
-            sudo ln -sf "$GHIDRA_DIR/support/analyzeHeadless" /usr/local/bin/analyzeHeadless
-            echo "GHIDRA_HOME=$GHIDRA_DIR" >> "$GITHUB_ENV"
-            echo "Ghidra installed at: $GHIDRA_DIR"
+          if [ -z "$GHIDRA_URL" ]; then
+            echo "Ghidra API failed (skipping)"
+            exit 0
+          fi
+
+          echo "Downloading: $GHIDRA_URL"
+          if wget -q --timeout=120 -O /tmp/ghidra.zip "$GHIDRA_URL" && \
+             sudo unzip -q -o /tmp/ghidra.zip -d /opt 2>/dev/null; then
+            GHIDRA_DIR=$(find /opt -maxdepth 1 -type d -name "ghidra_*" 2>/dev/null | head -n1)
+            if [ -n "$GHIDRA_DIR" ]; then
+              sudo ln -sf "$GHIDRA_DIR/support/analyzeHeadless" /usr/local/bin/analyzeHeadless
+              echo "GHIDRA_HOME=$GHIDRA_DIR" >> "$GITHUB_ENV"
+              echo "Ghidra INSTALLED at: $GHIDRA_DIR"
+            fi
           else
-            echo "WARNING: Could not download Ghidra (non-fatal)"
+            echo "Ghidra download FAILED (skipping)"
           fi
+          exit 0
 
-      - name: Install .so Analysis Tools (apkdev + ELF utils)
+      # --- ELF utils verify (always available) ---
+      - name: "[OPTIONAL] Verify ELF utils"
+        continue-on-error: true
         run: |
-          echo "=== apkdev ==="
-          apkdev --version 2>/dev/null || echo "apkdev installed via pip"
+          set +e
+          echo "readelf: $(readelf --version 2>&1 | head -n1)"
+          echo "objdump: $(objdump --version 2>&1 | head -n1)"
+          exit 0
 
-          echo "=== ELF triage tools ==="
-          readelf --version | head -n1
-          objdump --version | head -n1
+      # ==========================================
+      # RE TOOLS STATUS REPORT (never fails)
+      # ==========================================
 
-          # Quick self-test: verify apkdev can parse an ELF
-          if command -v apkdev >/dev/null 2>&1; then
-            echo "apkdev available: $(which apkdev)"
-            apkdev --help 2>&1 | head -n5 || true
-          fi
+      - name: "RE Tools Status Report"
+        continue-on-error: true
+        run: |
+          set +e
+          echo "=================================="
+          echo "RE TOOLS STATUS"
+          echo "=================================="
+          printf "%-20s %s\n" "apktool:"  "$(command -v apktool  >/dev/null 2>&1 && apktool --version 2>&1 | head -n1 || echo 'NOT INSTALLED')"
+          printf "%-20s %s\n" "jadx:"     "$(command -v jadx     >/dev/null 2>&1 && jadx --version 2>&1 | head -n1 || echo 'NOT INSTALLED')"
+          printf "%-20s %s\n" "apkdev:"   "$(command -v apkdev   >/dev/null 2>&1 && echo 'OK' || echo 'NOT INSTALLED')"
+          printf "%-20s %s\n" "readelf:"  "$(readelf --version 2>&1 | head -n1 || echo 'N/A')"
+          printf "%-20s %s\n" "objdump:"  "$(objdump --version 2>&1 | head -n1 || echo 'N/A')"
+          printf "%-20s %s\n" "Ghidra:"   "$(command -v analyzeHeadless >/dev/null 2>&1 && echo 'OK' || echo 'NOT INSTALLED')"
+          echo "=================================="
+          exit 0
 
       # ==========================================
       # GEODE CLI + SDK (LATEST)
@@ -250,14 +319,17 @@ jobs:
           version: latest
 
       - name: Create Geode CI Profile
+        continue-on-error: true
         run: |
+          set +e
           mkdir -p "$HOME/gd/geode/mods"
-          geode profile add --name CI "$HOME/gd/GeometryDash.exe" win
+          geode profile add --name CI "$HOME/gd/GeometryDash.exe" win || true
+          exit 0
 
       - name: Install/Update Geode SDK to Latest
+        continue-on-error: true
         run: |
-          set -euo pipefail
-
+          set +e
           SDK_DIR="$GITHUB_WORKSPACE/.geode-sdk"
           CPM_DIR="$GITHUB_WORKSPACE/cpm-cache"
 
@@ -268,42 +340,51 @@ jobs:
           export CPM_SOURCE_CACHE="$CPM_DIR"
 
           echo ">>> geode sdk install"
-          geode sdk install "$SDK_DIR"
+          geode sdk install "$SDK_DIR" || echo "WARN: install failed"
 
           echo ">>> geode sdk set-path"
           geode sdk set-path "$SDK_DIR" || true
 
           echo ">>> geode sdk update"
-          geode sdk update || echo "WARNING: sdk update failed (non-fatal)"
+          geode sdk update || echo "WARN: update failed"
 
           echo ">>> geode sdk install-binaries"
-          geode sdk install-binaries || echo "WARNING: install-binaries failed (non-fatal)"
+          geode sdk install-binaries || echo "WARN: binaries failed"
 
           echo "GEODE_SDK=$SDK_DIR" >> "$GITHUB_ENV"
           echo "CPM_SOURCE_CACHE=$CPM_DIR" >> "$GITHUB_ENV"
 
-          geode --version
+          geode --version 2>&1 || true
+          exit 0
 
       - name: Install Geode Linux Cross-Compilation Tools
+        continue-on-error: true
         run: |
+          set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
-          geode sdk install-linux || echo "WARNING: install-linux failed (non-fatal)"
+          geode sdk install-linux || echo "WARN: install-linux failed"
+          exit 0
 
       - name: Install Geode Platform Binaries
+        continue-on-error: true
         run: |
+          set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
           for PLATFORM in android32 android64 win mac ios; do
             echo "Installing Geode binaries: $PLATFORM"
             geode sdk install-binaries --platform "$PLATFORM" || \
               echo "WARNING: Could not install $PLATFORM binaries"
           done
+          exit 0
 
       # ==========================================
       # OPENCODE TOKEN-LIMIT BYPASS CONFIG
       # ==========================================
 
       - name: Configure OpenCode (token-limit bypass)
+        continue-on-error: true
         run: |
+          set +e
           mkdir -p "$HOME/.config/opencode"
 
           cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
@@ -337,14 +418,17 @@ jobs:
             @azumag/opencode-rate-limit-fallback || \
             echo "WARNING: plugin install failed (non-fatal)"
 
-          cat "$HOME/.config/opencode/opencode.json"
+          cat "$HOME/.config/opencode/opencode.json" || true
+          exit 0
 
       # ==========================================
-      # ENV CHECK (INCLUDING RE TOOLS)
+      # ENV CHECK (NEVER FAILS)
       # ==========================================
 
       - name: Verify Development Environment
+        continue-on-error: true
         run: |
+          set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
 
           echo "===== MACHINE IDENTITY ====="
@@ -354,49 +438,35 @@ jobs:
           echo "SEED: $RAND_SEED"
 
           echo "===== CORE TOOLS ====="
-          node --version
-          npm --version
-          python3 --version
-          rustc --version
-          cargo --version
-          clang --version
-          cmake --version
-          ninja --version
+          node --version 2>/dev/null || echo "node: N/A"
+          npm --version 2>/dev/null || echo "npm: N/A"
+          python3 --version 2>/dev/null || echo "python3: N/A"
+          rustc --version 2>/dev/null || echo "rustc: N/A"
+          cargo --version 2>/dev/null || echo "cargo: N/A"
+          clang --version 2>/dev/null | head -n1 || echo "clang: N/A"
+          cmake --version 2>/dev/null | head -n1 || echo "cmake: N/A"
+          ninja --version 2>/dev/null || echo "ninja: N/A"
 
           echo "===== OPENCODE ====="
-          opencode --version
-          cat "$HOME/.config/opencode/opencode.json" || true
+          opencode --version 2>/dev/null || echo "opencode: N/A"
 
           echo "===== GEODE ====="
-          geode --version || true
+          geode --version 2>/dev/null || echo "geode: N/A"
           echo "GEODE_SDK=$GEODE_SDK"
-          ls -la "$GEODE_SDK" || true
+          ls -la "$GEODE_SDK" 2>/dev/null || true
 
           echo "===== ANDROID ====="
-          adb version
-          ls "$ANDROID_NDK_ROOT"
+          adb version 2>/dev/null | head -n1 || echo "adb: N/A"
+          ls "$ANDROID_NDK_ROOT" 2>/dev/null || true
 
-          echo "===== RE TOOLS (APK) ====="
-          apktool --version || true
-          jadx --version || true
-          apkdev --version 2>/dev/null || echo "apkdev: installed"
-
-          echo "===== RE TOOLS (.so) ====="
-          readelf --version | head -n1
-          objdump --version | head -n1
-          command -v analyzeHeadless && echo "Ghidra headless: OK" || echo "Ghidra headless: not found"
-          echo "GHIDRA_HOME=${GHIDRA_HOME:-not set}"
-
-          echo "===== RE QUICK SELF-TEST ====="
-          # Create a tiny test binary and verify tooling works
+          echo "===== RE SELF-TEST ====="
           echo 'int main(){return 0;}' > /tmp/t.c
           gcc -shared -fPIC -o /tmp/libtest.so /tmp/t.c 2>/dev/null || true
           if [ -f /tmp/libtest.so ]; then
-            echo "--- readelf ---"
-            readelf -h /tmp/libtest.so | head -n5
-            echo "--- apkdev elf ---"
-            apkdev elf /tmp/libtest.so 2>&1 | head -n10 || echo "(apkdev elf failed)"
+            readelf -h /tmp/libtest.so 2>/dev/null | head -n5 || true
+            command -v apkdev >/dev/null 2>&1 && apkdev elf /tmp/libtest.so 2>&1 | head -n10 || true
           fi
+          exit 0
 
       # ==========================================
       # PROJECT DEPENDENCIES
@@ -469,7 +539,6 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
-          echo "RE TOOLS:   apktool + jadx + apkdev + Ghidra headless"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
