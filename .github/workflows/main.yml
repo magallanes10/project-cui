@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 360
 
     env:
-      LT_SUBDOMAIN: project-cui
       APP_PORT: 3300
       ROTATE_INTERVAL: 120
       SESSION_SECONDS: 21600
@@ -106,28 +105,26 @@ jobs:
             binutils elfutils coreutils
 
       # ==========================================
-      # CLOUDFLARED (for fallback)
+      # CLOUDFLARED (Quick Tunnel)
       # ==========================================
 
       - name: Install cloudflared
-        continue-on-error: true
         run: |
-          set +e
+          set -e
           echo "Installing cloudflared..."
           sudo mkdir -p --mode=0755 /usr/share/keyrings
           curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
-            | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null 2>&1 || true
+            | sudo tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
           echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared noble main' \
             | sudo tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
-          sudo apt-get update -qq || true
-          sudo apt-get install -y cloudflared || {
-            echo "apt cloudflared failed, trying direct binary..."
+          sudo apt-get update -qq
+          if ! sudo apt-get install -y cloudflared; then
+            echo "apt failed, falling back to direct binary..."
             curl -fsSL -o /tmp/cloudflared \
               https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
             sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
-          }
-          cloudflared --version || echo "cloudflared NOT available"
-          exit 0
+          fi
+          cloudflared --version
 
       # ==========================================
       # NODE.JS
@@ -142,13 +139,12 @@ jobs:
         run: |
           npm install -g --no-audit --no-fund \
             @opencode/cli pnpm yarn bun \
-            typescript tsx nodemon localtunnel
+            typescript tsx nodemon
           node --version
           npm --version
           opencode --version
           bun --version
           pnpm --version
-          lt --version
 
       # ==========================================
       # PYTHON
@@ -382,8 +378,7 @@ jobs:
           geode --version 2>/dev/null || echo "geode: N/A"
           echo "===== ANDROID ====="
           adb version 2>/dev/null | head -n1 || echo "adb: N/A"
-          echo "===== TUNNELS ====="
-          lt --version 2>/dev/null || echo "lt: N/A"
+          echo "===== TUNNEL ====="
           cloudflared --version 2>/dev/null || echo "cloudflared: N/A"
           exit 0
 
@@ -423,115 +418,73 @@ jobs:
           if [ "$READY" != "1" ]; then cat app.log; exit 1; fi
 
       # ==========================================
-      # TUNNEL: localtunnel first, Cloudflare fallback
+      # CLOUDFLARE QUICK TUNNEL (only)
       # ==========================================
 
-      - name: Start tunnel (localtunnel → Cloudflare fallback)
+      - name: Start Cloudflare Quick Tunnel
         id: tunnel
         run: |
-          echo "=== Tunnel strategy: localtunnel (loca.lt) first, Cloudflare trycloudflare.com fallback ==="
+          echo "=== Starting Cloudflare Quick Tunnel (trycloudflare.com) ==="
 
-          # Kill any old processes
-          [ -f tunnel.pid ] && kill "$(cat tunnel.pid)" 2>/dev/null || true
           [ -f cf.pid ] && kill "$(cat cf.pid)" 2>/dev/null || true
-          rm -f tunnel.log cf.log
+          rm -f cf.log
 
-          TUNNEL_URL=""
-          TUNNEL_BACKEND=""
-
-          # ---------- PHASE 1: localtunnel ----------
-          echo ">>> Phase 1: trying localtunnel (loca.lt)..."
-
+          # Restart loop: no timeout cap, let cloudflared run until it
+          # exits on its own. SIGTERM/124/143 exit codes are treated as
+          # normal restarts (NOT failures) so the step never returns 1.
           (
             while true; do
-              echo "[$(date -u +%FT%TZ)] starting lt..." >> tunnel.log
-              timeout 90 stdbuf -oL -eL \
-                lt --port ${APP_PORT} \
-                   --local-host 127.0.0.1 \
-                   --subdomain "$LT_SUBDOMAIN" \
-                   >> tunnel.log 2>&1
+              echo "[$(date -u +%FT%TZ)] starting cloudflared..." >> cf.log
+              stdbuf -oL -eL \
+                cloudflared tunnel --no-autoupdate \
+                  --url "http://127.0.0.1:${APP_PORT}" \
+                  >> cf.log 2>&1
               RC=$?
-              echo "[$(date -u +%FT%TZ)] lt exited (code $RC), restarting in 2s..." >> tunnel.log
+              case "$RC" in
+                124|143|0)
+                  echo "[$(date -u +%FT%TZ)] cloudflared normal exit (code $RC), restarting in 2s..." >> cf.log
+                  ;;
+                *)
+                  echo "[$(date -u +%FT%TZ)] cloudflared crashed (code $RC), restarting in 2s..." >> cf.log
+                  ;;
+              esac
               sleep 2
             done
           ) &
-          echo $! > tunnel.pid
+          echo $! > cf.pid
 
-          # Wait up to 120s for a loca.lt URL
-          for i in {1..120}; do
-            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log 2>/dev/null | tail -n1 || true)
-            if [ -n "$URL" ]; then
-              TUNNEL_URL="$URL"
-              TUNNEL_BACKEND="localtunnel"
-              break
-            fi
-            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
-              echo "localtunnel loop died, will fallback"
-              break
+          # Wait up to 60s for the trycloudflare.com URL
+          URL=""
+          for i in {1..60}; do
+            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' cf.log 2>/dev/null | tail -n1 || true)
+            [ -n "$URL" ] && break
+            if ! kill -0 "$(cat cf.pid)" 2>/dev/null; then
+              echo "cloudflared loop died!"
+              cat cf.log
+              exit 1
             fi
             sleep 1
           done
 
-          # ---------- PHASE 2: Cloudflare fallback ----------
-          if [ -z "$TUNNEL_URL" ]; then
-            echo ">>> localtunnel FAILED — falling back to Cloudflare Quick Tunnel..."
-            kill "$(cat tunnel.pid)" 2>/dev/null || true
-            cat tunnel.log 2>/dev/null | tail -n20 || true
-
-            # Start cloudflared Quick Tunnel
-            (
-              while true; do
-                echo "[$(date -u +%FT%TZ)] starting cloudflared..." >> cf.log
-                timeout 3600 stdbuf -oL -eL \
-                  cloudflared tunnel --url "http://127.0.0.1:${APP_PORT}" \
-                  >> cf.log 2>&1
-                RC=$?
-                echo "[$(date -u +%FT%TZ)] cloudflared exited (code $RC), restarting in 2s..." >> cf.log
-                sleep 2
-              done
-            ) &
-            echo $! > cf.pid
-
-            # Wait up to 60s for a trycloudflare.com URL
-            for i in {1..60}; do
-              URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' cf.log 2>/dev/null | tail -n1 || true)
-              if [ -n "$URL" ]; then
-                TUNNEL_URL="$URL"
-                TUNNEL_BACKEND="cloudflare"
-                break
-              fi
-              if ! kill -0 "$(cat cf.pid)" 2>/dev/null; then
-                echo "cloudflared loop died!"
-                break
-              fi
-              sleep 1
-            done
-          fi
-
-          if [ -z "$TUNNEL_URL" ]; then
-            echo "ERROR: BOTH localtunnel and Cloudflare failed!"
-            echo "--- tunnel.log ---"; cat tunnel.log 2>/dev/null || true
-            echo "--- cf.log ---";     cat cf.log 2>/dev/null || true
+          if [ -z "$URL" ]; then
+            echo "No trycloudflare.com URL after 60s. Log:"
+            cat cf.log
             exit 1
           fi
 
-          echo ">>> TUNNEL ACTIVE: $TUNNEL_BACKEND -> $TUNNEL_URL"
-          echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_ENV"
-          echo "TUNNEL_BACKEND=$TUNNEL_BACKEND" >> "$GITHUB_ENV"
-          echo "tunnel_url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+          echo "tunnel_url=$URL" >> "$GITHUB_OUTPUT"
+          echo "Cloudflare Quick Tunnel URL: $URL"
 
-      - name: Diagnose tunnels if stuck
+      - name: Diagnose tunnel if stuck
         if: failure()
         run: |
-          echo "=== tunnel.log (localtunnel) ==="
-          cat tunnel.log 2>/dev/null || true
-          echo "=== cf.log (cloudflare) ==="
+          echo "=== cf.log ==="
           cat cf.log 2>/dev/null || true
           echo "=== process tree ==="
-          ps -ef | grep -E 'lt|cloudflared|node' | grep -v grep || true
-          echo "=== DNS checks ==="
-          getent hosts localtunnel.me || echo "localtunnel DNS FAIL"
-          getent hosts trycloudflare.com || echo "trycloudflare DNS FAIL"
+          ps -ef | grep -E 'cloudflared|node' | grep -v grep || true
+          echo "=== DNS check ==="
+          getent hosts trycloudflare.com || echo "DNS FAIL"
 
       - name: Display Public URL
         run: |
@@ -539,7 +492,7 @@ jobs:
           echo "CC PROJECT CLOUD ENVIRONMENT"
           echo "=================================="
           echo "PUBLIC URL: $TUNNEL_URL"
-          echo "BACKEND:    $TUNNEL_BACKEND"
+          echo "BACKEND:    cloudflare-quick-tunnel"
           echo "PORT:       ${APP_PORT}"
           echo "HOST:       $RAND_HOST"
           echo "IP:         $RAND_IP"
@@ -548,10 +501,7 @@ jobs:
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
           echo "=================================="
           for i in {1..30}; do
-            if curl -fsS -H "bypass-tunnel-reminder: true" \
-                "$TUNNEL_URL/api/status" -o /dev/null 2>&1 || \
-               curl -fsS -H "bypass-tunnel-reminder: true" \
-                "$TUNNEL_URL/" -o /dev/null 2>&1; then
+            if curl -fsS "$TUNNEL_URL" -o /dev/null 2>&1; then
               echo "Public URL is reachable."
               break
             fi
@@ -592,33 +542,19 @@ jobs:
           END=$((SECONDS + ${SESSION_SECONDS}))
           NEXT_ROTATE=$((SECONDS + ${ROTATE_INTERVAL}))
 
-          # Determine which tunnel backend is active
-          if [ "${TUNNEL_BACKEND:-}" = "cloudflare" ]; then
-            TUNNEL_PID_FILE="cf.pid"
-            TUNNEL_LOG_FILE="cf.log"
-          else
-            TUNNEL_PID_FILE="tunnel.pid"
-            TUNNEL_LOG_FILE="tunnel.log"
-          fi
-
-          echo "Monitoring tunnel backend: $TUNNEL_BACKEND ($TUNNEL_PID_FILE)"
-
           while [ "$SECONDS" -lt "$END" ]; do
-            # app check
             if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
               echo "app stopped!"
               cat app.log || true
               exit 1
             fi
 
-            # active tunnel check
-            if ! kill -0 "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null; then
-              echo "tunnel backend ($TUNNEL_BACKEND) stopped!"
-              cat "$TUNNEL_LOG_FILE" || true
+            if ! kill -0 "$(cat cf.pid)" 2>/dev/null; then
+              echo "cloudflared loop stopped!"
+              cat cf.log || true
               exit 1
             fi
 
-            # rotate identity every ROTATE_INTERVAL
             if [ "$SECONDS" -ge "$NEXT_ROTATE" ]; then
               rotate_identity
               NEXT_ROTATE=$((SECONDS + ${ROTATE_INTERVAL}))
@@ -643,7 +579,6 @@ jobs:
             exit 0
           fi
 
-          [ -f tunnel.pid ] && kill "$(cat tunnel.pid)" 2>/dev/null || true
           [ -f cf.pid ] && kill "$(cat cf.pid)" 2>/dev/null || true
           [ -f app.pid ] && kill "$(cat app.pid)" 2>/dev/null || true
 
