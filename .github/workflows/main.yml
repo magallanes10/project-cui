@@ -87,7 +87,7 @@ jobs:
           echo "npm_config_cache=/tmp/.npm-cache" >> "$GITHUB_ENV"
 
       # ==========================================
-      # SYSTEM PACKAGES (required)
+      # SYSTEM PACKAGES
       # ==========================================
 
       - name: Install Linux Development Tools
@@ -127,7 +127,7 @@ jobs:
           lt --version
 
       # ==========================================
-      # PYTHON (required)
+      # PYTHON
       # ==========================================
 
       - name: Setup Python Tools
@@ -172,126 +172,55 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # ==========================================
-      # REVERSE ENGINEERING TOOLS (ALL OPTIONAL)
-      # Every step has continue-on-error: true
+      # REVERSE ENGINEERING TOOLS (OPTIONAL)
       # ==========================================
 
-      # --- apkdev (Python package, safest) ---
       - name: "[OPTIONAL] Install apkdev (Python)"
         continue-on-error: true
         run: |
           set +e
           python3 -m pip install --user --break-system-packages --no-cache-dir apkdev
           export PATH="$HOME/.local/bin:$PATH"
-          if command -v apkdev >/dev/null 2>&1; then
-            echo "apkdev INSTALLED: $(which apkdev)"
-            apkdev --version 2>/dev/null || true
-          else
-            echo "apkdev NOT available (skipping)"
-          fi
+          command -v apkdev >/dev/null 2>&1 && echo "apkdev INSTALLED" || echo "apkdev NOT available"
           exit 0
 
-      # --- apktool (manual download, version resolved) ---
       - name: "[OPTIONAL] Install apktool"
         continue-on-error: true
         run: |
           set +e
-          echo "--- Installing apktool ---"
-
           APKTOOL_VER=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null)
-
-          if [ -z "$APKTOOL_VER" ]; then
-            APKTOOL_VER="v2.11.1"    # hardcoded fallback
-            echo "API failed — using fallback version $APKTOOL_VER"
-          fi
-
+          [ -z "$APKTOOL_VER" ] && APKTOOL_VER="v2.11.1"
           VER_NUM="${APKTOOL_VER#v}"
-          JAR_URL="https://github.com/iBotPeaches/Apktool/releases/download/${APKTOOL_VER}/apktool_${VER_NUM}.jar"
-
-          echo "Downloading: $JAR_URL"
-          if sudo wget -q --timeout=30 -O /usr/local/bin/apktool.jar "$JAR_URL"; then
+          if sudo wget -q --timeout=30 -O /usr/local/bin/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/${APKTOOL_VER}/apktool_${VER_NUM}.jar"; then
             sudo tee /usr/local/bin/apktool >/dev/null <<'EOF'
           #!/bin/bash
           exec java -jar /usr/local/bin/apktool.jar "$@"
           EOF
             sudo chmod +x /usr/local/bin/apktool
-            echo "apktool INSTALLED: $(apktool --version 2>&1 | head -n1)"
+            echo "apktool INSTALLED"
           else
             echo "apktool download FAILED (skipping)"
           fi
           exit 0
 
-      # --- jadx (manual download, version resolved) ---
       - name: "[OPTIONAL] Install jadx"
         continue-on-error: true
         run: |
           set +e
-          echo "--- Installing jadx ---"
-
           JADX_VER=$(curl -fsSL https://api.github.com/repos/skylot/jadx/releases/latest 2>/dev/null \
             | jq -r '.tag_name // empty' 2>/dev/null | sed 's/^v//')
-
-          if [ -z "$JADX_VER" ]; then
-            JADX_VER="1.5.1"    # hardcoded fallback
-            echo "API failed — using fallback version $JADX_VER"
-          fi
-
-          ZIP_URL="https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip"
-          echo "Downloading: $ZIP_URL"
-
-          if wget -q --timeout=60 -O /tmp/jadx.zip "$ZIP_URL" && \
+          [ -z "$JADX_VER" ] && JADX_VER="1.5.1"
+          if wget -q --timeout=60 -O /tmp/jadx.zip \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VER}/jadx-${JADX_VER}.zip" && \
              sudo unzip -q -o /tmp/jadx.zip -d /opt/jadx 2>/dev/null; then
             sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
-            [ -f /opt/jadx/bin/jadx-gui ] && sudo ln -sf /opt/jadx/bin/jadx-gui /usr/local/bin/jadx-gui
-            echo "jadx INSTALLED: $(jadx --version 2>&1 | head -n1)"
+            echo "jadx INSTALLED"
           else
             echo "jadx download FAILED (skipping)"
           fi
           exit 0
-
-      # --- Ghidra headless (large, optional) ---
-      - name: "[OPTIONAL] Install Ghidra headless"
-        continue-on-error: true
-        run: |
-          set +e
-          echo "--- Installing Ghidra headless ---"
-
-          GHIDRA_URL=$(curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest 2>/dev/null \
-            | jq -r '.assets[]? | select(.name | test("PUBLIC.*\\.zip$")) | .browser_download_url' 2>/dev/null \
-            | head -n1)
-
-          if [ -z "$GHIDRA_URL" ]; then
-            echo "Ghidra API failed (skipping)"
-            exit 0
-          fi
-
-          echo "Downloading: $GHIDRA_URL"
-          if wget -q --timeout=120 -O /tmp/ghidra.zip "$GHIDRA_URL" && \
-             sudo unzip -q -o /tmp/ghidra.zip -d /opt 2>/dev/null; then
-            GHIDRA_DIR=$(find /opt -maxdepth 1 -type d -name "ghidra_*" 2>/dev/null | head -n1)
-            if [ -n "$GHIDRA_DIR" ]; then
-              sudo ln -sf "$GHIDRA_DIR/support/analyzeHeadless" /usr/local/bin/analyzeHeadless
-              echo "GHIDRA_HOME=$GHIDRA_DIR" >> "$GITHUB_ENV"
-              echo "Ghidra INSTALLED at: $GHIDRA_DIR"
-            fi
-          else
-            echo "Ghidra download FAILED (skipping)"
-          fi
-          exit 0
-
-      # --- ELF utils verify (always available) ---
-      - name: "[OPTIONAL] Verify ELF utils"
-        continue-on-error: true
-        run: |
-          set +e
-          echo "readelf: $(readelf --version 2>&1 | head -n1)"
-          echo "objdump: $(objdump --version 2>&1 | head -n1)"
-          exit 0
-
-      # ==========================================
-      # RE TOOLS STATUS REPORT (never fails)
-      # ==========================================
 
       - name: "RE Tools Status Report"
         continue-on-error: true
@@ -305,7 +234,6 @@ jobs:
           printf "%-20s %s\n" "apkdev:"   "$(command -v apkdev   >/dev/null 2>&1 && echo 'OK' || echo 'NOT INSTALLED')"
           printf "%-20s %s\n" "readelf:"  "$(readelf --version 2>&1 | head -n1 || echo 'N/A')"
           printf "%-20s %s\n" "objdump:"  "$(objdump --version 2>&1 | head -n1 || echo 'N/A')"
-          printf "%-20s %s\n" "Ghidra:"   "$(command -v analyzeHeadless >/dev/null 2>&1 && echo 'OK' || echo 'NOT INSTALLED')"
           echo "=================================="
           exit 0
 
@@ -332,28 +260,16 @@ jobs:
           set +e
           SDK_DIR="$GITHUB_WORKSPACE/.geode-sdk"
           CPM_DIR="$GITHUB_WORKSPACE/cpm-cache"
-
           rm -rf "$SDK_DIR" "$CPM_DIR"
           mkdir -p "$SDK_DIR"
-
           export GEODE_SDK="$SDK_DIR"
           export CPM_SOURCE_CACHE="$CPM_DIR"
-
-          echo ">>> geode sdk install"
           geode sdk install "$SDK_DIR" || echo "WARN: install failed"
-
-          echo ">>> geode sdk set-path"
           geode sdk set-path "$SDK_DIR" || true
-
-          echo ">>> geode sdk update"
           geode sdk update || echo "WARN: update failed"
-
-          echo ">>> geode sdk install-binaries"
           geode sdk install-binaries || echo "WARN: binaries failed"
-
           echo "GEODE_SDK=$SDK_DIR" >> "$GITHUB_ENV"
           echo "CPM_SOURCE_CACHE=$CPM_DIR" >> "$GITHUB_ENV"
-
           geode --version 2>&1 || true
           exit 0
 
@@ -371,7 +287,6 @@ jobs:
           set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
           for PLATFORM in android32 android64 win mac ios; do
-            echo "Installing Geode binaries: $PLATFORM"
             geode sdk install-binaries --platform "$PLATFORM" || \
               echo "WARNING: Could not install $PLATFORM binaries"
           done
@@ -386,7 +301,6 @@ jobs:
         run: |
           set +e
           mkdir -p "$HOME/.config/opencode"
-
           cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -412,17 +326,14 @@ jobs:
             "cooldownMs": 60000
           }
           JSON
-
           npm install -g --no-audit --no-fund \
             opencode-context-trimmer \
             @azumag/opencode-rate-limit-fallback || \
             echo "WARNING: plugin install failed (non-fatal)"
-
-          cat "$HOME/.config/opencode/opencode.json" || true
           exit 0
 
       # ==========================================
-      # ENV CHECK (NEVER FAILS)
+      # ENV CHECK
       # ==========================================
 
       - name: Verify Development Environment
@@ -430,42 +341,25 @@ jobs:
         run: |
           set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
-
           echo "===== MACHINE IDENTITY ====="
           echo "HOST: $RAND_HOST"
           echo "IP:   $RAND_IP"
           echo "MAC:  $RAND_MAC"
-          echo "SEED: $RAND_SEED"
-
           echo "===== CORE TOOLS ====="
           node --version 2>/dev/null || echo "node: N/A"
           npm --version 2>/dev/null || echo "npm: N/A"
           python3 --version 2>/dev/null || echo "python3: N/A"
           rustc --version 2>/dev/null || echo "rustc: N/A"
-          cargo --version 2>/dev/null || echo "cargo: N/A"
           clang --version 2>/dev/null | head -n1 || echo "clang: N/A"
           cmake --version 2>/dev/null | head -n1 || echo "cmake: N/A"
-          ninja --version 2>/dev/null || echo "ninja: N/A"
-
           echo "===== OPENCODE ====="
           opencode --version 2>/dev/null || echo "opencode: N/A"
-
           echo "===== GEODE ====="
           geode --version 2>/dev/null || echo "geode: N/A"
-          echo "GEODE_SDK=$GEODE_SDK"
-          ls -la "$GEODE_SDK" 2>/dev/null || true
-
           echo "===== ANDROID ====="
           adb version 2>/dev/null | head -n1 || echo "adb: N/A"
-          ls "$ANDROID_NDK_ROOT" 2>/dev/null || true
-
-          echo "===== RE SELF-TEST ====="
-          echo 'int main(){return 0;}' > /tmp/t.c
-          gcc -shared -fPIC -o /tmp/libtest.so /tmp/t.c 2>/dev/null || true
-          if [ -f /tmp/libtest.so ]; then
-            readelf -h /tmp/libtest.so 2>/dev/null | head -n5 || true
-            command -v apkdev >/dev/null 2>&1 && apkdev elf /tmp/libtest.so 2>&1 | head -n10 || true
-          fi
+          echo "===== LOCALTUNNEL ====="
+          lt --version 2>/dev/null || echo "lt: N/A"
           exit 0
 
       # ==========================================
@@ -481,7 +375,7 @@ jobs:
           fi
 
       # ==========================================
-      # APP + LOCALTUNNEL
+      # APP + LOCALTUNNEL (AUTO-RESTART LOOP)
       # ==========================================
 
       - name: Start Project on Port 3300
@@ -503,25 +397,49 @@ jobs:
           done
           if [ "$READY" != "1" ]; then cat app.log; exit 1; fi
 
-      - name: Start localtunnel
+      - name: Start localtunnel (auto-restart loop)
         id: tunnel
         run: |
           echo "Requested subdomain: $LT_SUBDOMAIN"
-          nohup lt --port ${APP_PORT} \
-            --local-host 127.0.0.1 \
-            --subdomain "$LT_SUBDOMAIN" \
-            > tunnel.log 2>&1 &
+
+          # Kill any old process
+          [ -f tunnel.pid ] && kill "$(cat tunnel.pid)" 2>/dev/null || true
+          rm -f tunnel.log
+
+          # Start lt in a restart loop, run in background
+          (
+            while true; do
+              echo "[$(date -u +%FT%TZ)] starting lt..."
+              lt --port ${APP_PORT} \
+                 --local-host 127.0.0.1 \
+                 --subdomain "$LT_SUBDOMAIN" \
+                 >> tunnel.log 2>&1
+
+              echo "[$(date -u +%FT%TZ)] lt exited (code $?), restarting in 3s..."
+              sleep 3
+            done
+          ) &
           echo $! > tunnel.pid
+
+          # Wait for the first valid URL
           URL=""
           for i in {1..60}; do
-            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log | head -n1 || true)
+            URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log 2>/dev/null | tail -n1 || true)
             [ -n "$URL" ] && break
-            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then cat tunnel.log; exit 1; fi
             sleep 1
           done
-          if [ -z "$URL" ]; then cat tunnel.log; exit 1; fi
+
+          if [ -z "$URL" ]; then
+            echo "Could not determine localtunnel URL. Log:"
+            cat tunnel.log
+            exit 1
+          fi
+
           EXPECTED="https://${LT_SUBDOMAIN}.loca.lt"
-          [ "$URL" != "$EXPECTED" ] && echo "WARNING: got $URL instead of $EXPECTED"
+          if [ "$URL" != "$EXPECTED" ]; then
+            echo "WARNING: got $URL instead of $EXPECTED"
+          fi
+
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           echo "tunnel_url=$URL" >> "$GITHUB_OUTPUT"
           echo "localtunnel URL: $URL"
@@ -539,6 +457,7 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
+          echo "TUNNEL:     localtunnel (auto-restart)"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
