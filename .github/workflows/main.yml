@@ -103,7 +103,7 @@ jobs:
             libxrandr-dev libxi-dev libxinerama-dev \
             libxcursor-dev libasound2-dev \
             openjdk-21-jdk \
-            binutils elfutils
+            binutils elfutils coreutils
 
       # ==========================================
       # NODE.JS
@@ -375,7 +375,7 @@ jobs:
           fi
 
       # ==========================================
-      # APP + LOCALTUNNEL (AUTO-RESTART LOOP)
+      # APP
       # ==========================================
 
       - name: Start Project on Port 3300
@@ -397,52 +397,74 @@ jobs:
           done
           if [ "$READY" != "1" ]; then cat app.log; exit 1; fi
 
-      - name: Start localtunnel (auto-restart loop)
+      # ==========================================
+      # LOCALTUNNEL (loca.lt ONLY, FORCED RESTART)
+      # ==========================================
+
+      - name: Start localtunnel (loca.lt only)
         id: tunnel
         run: |
-          echo "Requested subdomain: $LT_SUBDOMAIN"
+          echo "Requested subdomain: $LT_SUBDOMAIN (best-effort on loca.lt)"
 
-          # Kill any old process
           [ -f tunnel.pid ] && kill "$(cat tunnel.pid)" 2>/dev/null || true
           rm -f tunnel.log
 
-          # Start lt in a restart loop, run in background
+          # Background restart loop: each lt attempt capped at 90s.
+          # stdbuf forces line-buffered output so URL appears live.
           (
             while true; do
-              echo "[$(date -u +%FT%TZ)] starting lt..."
-              lt --port ${APP_PORT} \
-                 --local-host 127.0.0.1 \
-                 --subdomain "$LT_SUBDOMAIN" \
-                 >> tunnel.log 2>&1
-
-              echo "[$(date -u +%FT%TZ)] lt exited (code $?), restarting in 3s..."
-              sleep 3
+              echo "[$(date -u +%FT%TZ)] starting lt..." >> tunnel.log
+              timeout 90 stdbuf -oL -eL \
+                lt --port ${APP_PORT} \
+                   --local-host 127.0.0.1 \
+                   --subdomain "$LT_SUBDOMAIN" \
+                   >> tunnel.log 2>&1
+              RC=$?
+              echo "[$(date -u +%FT%TZ)] lt exited (code $RC), restarting in 2s..." >> tunnel.log
+              sleep 2
             done
           ) &
           echo $! > tunnel.pid
 
-          # Wait for the first valid URL
+          # Wait up to 120s for ANY *.loca.lt URL (random fallback allowed)
           URL=""
-          for i in {1..60}; do
+          for i in {1..120}; do
             URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.loca\.lt' tunnel.log 2>/dev/null | tail -n1 || true)
             [ -n "$URL" ] && break
+            if ! kill -0 "$(cat tunnel.pid)" 2>/dev/null; then
+              echo "tunnel loop died!"
+              cat tunnel.log
+              exit 1
+            fi
             sleep 1
           done
 
           if [ -z "$URL" ]; then
-            echo "Could not determine localtunnel URL. Log:"
+            echo "No loca.lt URL after 120s. Log:"
             cat tunnel.log
             exit 1
           fi
 
           EXPECTED="https://${LT_SUBDOMAIN}.loca.lt"
           if [ "$URL" != "$EXPECTED" ]; then
-            echo "WARNING: got $URL instead of $EXPECTED"
+            echo "NOTE: project-cui unavailable — got random subdomain: $URL"
           fi
 
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
           echo "tunnel_url=$URL" >> "$GITHUB_OUTPUT"
           echo "localtunnel URL: $URL"
+
+      - name: Diagnose tunnel if stuck
+        if: failure()
+        run: |
+          echo "=== tunnel.log ==="
+          cat tunnel.log 2>/dev/null || true
+          echo "=== process tree ==="
+          ps -ef | grep -E 'lt|node|timeout' | grep -v grep || true
+          echo "=== DNS check ==="
+          getent hosts localtunnel.me || echo "DNS FAIL"
+          echo "=== manual probe (20s) ==="
+          timeout 20 lt --port ${APP_PORT} --subdomain "$LT_SUBDOMAIN" 2>&1 | head -n20 || true
 
       - name: Display Public URL
         run: |
@@ -457,7 +479,7 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
-          echo "TUNNEL:     localtunnel (auto-restart)"
+          echo "TUNNEL:     localtunnel (loca.lt, forced restart)"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS -H "bypass-tunnel-reminder: true" \
