@@ -313,99 +313,6 @@ jobs:
           exit 0
 
       # ==========================================
-      # NOVACODE INSTALL + CONFIG
-      # ==========================================
-
-      - name: Install NovaCode
-        continue-on-error: true
-        run: |
-          set +e
-          echo "=== Installing NovaCode ==="
-          timeout 180 python3 -m pip install --user --break-system-packages --no-cache-dir novacode-tui || \
-            echo "WARNING: novacode-tui install failed or timed out"
-          export PATH="$HOME/.local/bin:$PATH"
-          command -v novacode >/dev/null 2>&1 && echo "NovaCode INSTALLED: $(which novacode)" || echo "NovaCode NOT available"
-          exit 0
-
-      - name: Configure NovaCode (multi-key rotation)
-        continue-on-error: true
-        env:
-          NVIDIA_NIM_KEY_1: ${{ secrets.NVIDIA_NIM_KEY_1 }}
-          NVIDIA_NIM_KEY_2: ${{ secrets.NVIDIA_NIM_KEY_2 }}
-          NVIDIA_NIM_KEY_3: ${{ secrets.NVIDIA_NIM_KEY_3 }}
-        run: |
-          set +e
-          export PATH="$HOME/.local/bin:$PATH"
-
-          if ! command -v novacode >/dev/null 2>&1; then
-            echo "NovaCode not installed — skipping config"
-            exit 0
-          fi
-
-          echo "=== Configuring NovaCode keys ==="
-          for KEY in "$NVIDIA_NIM_KEY_1" "$NVIDIA_NIM_KEY_2" "$NVIDIA_NIM_KEY_3"; do
-            if [ -n "$KEY" ]; then
-              echo "$KEY" | timeout 30 novacode keys add || echo "WARN: key add failed"
-            fi
-          done
-
-          echo "=== NovaCode keys list ==="
-          timeout 30 novacode keys list 2>/dev/null || echo "no keys configured"
-          exit 0
-
-      # ==========================================
-      # OPENCODE UNLIMITED CONFIG (fixed: timeout + retries)
-      # ==========================================
-
-      - name: Configure OpenCode (unlimited bypass)
-        continue-on-error: true
-        run: |
-          set +e
-          mkdir -p "$HOME/.config/opencode"
-
-          # 1) opencode.json
-          cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
-          {
-            "$schema": "https://opencode.ai/config.json",
-            "compaction": { "auto": false },
-            "plugin": ["opencode-free"],
-            "provider": {
-              "default": {
-                "models": {
-                  "default": {
-                    "limit": {
-                      "context": 131072,
-                      "output": 16384
-                    }
-                  }
-                }
-              }
-            }
-          }
-          JSON
-
-          # 2) opencode-free.json
-          cat > "$HOME/.config/opencode/opencode-free.json" <<'JSON'
-          {
-            "enabled": true,
-            "logLevel": "info",
-            "maxRetries": 5,
-            "retryDelay": 1000,
-            "useProxy": false
-          }
-          JSON
-
-          echo "=== Installing opencode-free (120s timeout) ==="
-          timeout 120 npm install -g --no-audit --no-fund \
-            --fetch-timeout=30000 \
-            --fetch-retries=2 \
-            opencode-free || echo "WARNING: opencode-free install failed or timed out"
-
-          echo "=== Configuration files written ==="
-          ls -la "$HOME/.config/opencode/"
-          exit 0
-
-      # ==========================================
       # ENV CHECK
       # ==========================================
 
@@ -428,8 +335,6 @@ jobs:
           cmake --version 2>/dev/null | head -n1 || echo "cmake: N/A"
           echo "===== OPENCODE ====="
           opencode --version 2>/dev/null || echo "opencode: N/A"
-          echo "===== NOVACODE ====="
-          novacode --version 2>/dev/null || echo "novacode: N/A"
           echo "===== GEODE ====="
           geode --version 2>/dev/null || echo "geode: N/A"
           echo "===== ANDROID ====="
@@ -551,8 +456,6 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
-          echo "OPENCODE:   opencode-free plugin (unlimited bypass)"
-          echo "NOVACODE:   multi-key NIM rotation (auto-failover on 429)"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS "$TUNNEL_URL" -o /dev/null 2>&1; then
