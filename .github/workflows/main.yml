@@ -321,8 +321,8 @@ jobs:
         run: |
           set +e
           echo "=== Installing NovaCode ==="
-          python3 -m pip install --user --break-system-packages --no-cache-dir novacode-tui || \
-            echo "WARNING: novacode-tui install failed"
+          timeout 180 python3 -m pip install --user --break-system-packages --no-cache-dir novacode-tui || \
+            echo "WARNING: novacode-tui install failed or timed out"
           export PATH="$HOME/.local/bin:$PATH"
           command -v novacode >/dev/null 2>&1 && echo "NovaCode INSTALLED: $(which novacode)" || echo "NovaCode NOT available"
           exit 0
@@ -343,22 +343,18 @@ jobs:
           fi
 
           echo "=== Configuring NovaCode keys ==="
-          # Add up to 3 NIM keys from secrets (multi-key rotation)
           for KEY in "$NVIDIA_NIM_KEY_1" "$NVIDIA_NIM_KEY_2" "$NVIDIA_NIM_KEY_3"; do
             if [ -n "$KEY" ]; then
-              echo "$KEY" | novacode keys add || echo "WARN: key add failed"
+              echo "$KEY" | timeout 30 novacode keys add || echo "WARN: key add failed"
             fi
           done
 
           echo "=== NovaCode keys list ==="
-          novacode keys list 2>/dev/null || echo "no keys configured"
-
-          echo "=== NovaCode config ==="
-          novacode config 2>/dev/null || true
+          timeout 30 novacode keys list 2>/dev/null || echo "no keys configured"
           exit 0
 
       # ==========================================
-      # OPENCODE UNLIMITED CONFIG (opencode-free)
+      # OPENCODE UNLIMITED CONFIG (fixed: timeout + retries)
       # ==========================================
 
       - name: Configure OpenCode (unlimited bypass)
@@ -367,6 +363,7 @@ jobs:
           set +e
           mkdir -p "$HOME/.config/opencode"
 
+          # 1) opencode.json
           cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -387,22 +384,25 @@ jobs:
           }
           JSON
 
+          # 2) opencode-free.json
           cat > "$HOME/.config/opencode/opencode-free.json" <<'JSON'
           {
             "enabled": true,
             "logLevel": "info",
             "maxRetries": 5,
             "retryDelay": 1000,
-            "useProxy": false,
-            "proxyUrl": "http://localhost:8080"
+            "useProxy": false
           }
           JSON
 
-          npm install -g --no-audit --no-fund opencode-free || \
-            echo "WARNING: opencode-free install failed"
+          echo "=== Installing opencode-free (120s timeout) ==="
+          timeout 120 npm install -g --no-audit --no-fund \
+            --fetch-timeout=30000 \
+            --fetch-retries=2 \
+            opencode-free || echo "WARNING: opencode-free install failed or timed out"
 
-          echo "=== opencode.json ==="
-          cat "$HOME/.config/opencode/opencode.json"
+          echo "=== Configuration files written ==="
+          ls -la "$HOME/.config/opencode/"
           exit 0
 
       # ==========================================
