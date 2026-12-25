@@ -313,22 +313,65 @@ jobs:
           exit 0
 
       # ==========================================
-      # OPENCODE TOKEN-LIMIT BYPASS CONFIG
+      # NOVACODE INSTALL + CONFIG
       # ==========================================
 
-      - name: Configure OpenCode (token-limit bypass)
+      - name: Install NovaCode
+        continue-on-error: true
+        run: |
+          set +e
+          echo "=== Installing NovaCode ==="
+          python3 -m pip install --user --break-system-packages --no-cache-dir novacode-tui || \
+            echo "WARNING: novacode-tui install failed"
+          export PATH="$HOME/.local/bin:$PATH"
+          command -v novacode >/dev/null 2>&1 && echo "NovaCode INSTALLED: $(which novacode)" || echo "NovaCode NOT available"
+          exit 0
+
+      - name: Configure NovaCode (multi-key rotation)
+        continue-on-error: true
+        env:
+          NVIDIA_NIM_KEY_1: ${{ secrets.NVIDIA_NIM_KEY_1 }}
+          NVIDIA_NIM_KEY_2: ${{ secrets.NVIDIA_NIM_KEY_2 }}
+          NVIDIA_NIM_KEY_3: ${{ secrets.NVIDIA_NIM_KEY_3 }}
+        run: |
+          set +e
+          export PATH="$HOME/.local/bin:$PATH"
+
+          if ! command -v novacode >/dev/null 2>&1; then
+            echo "NovaCode not installed — skipping config"
+            exit 0
+          fi
+
+          echo "=== Configuring NovaCode keys ==="
+          # Add up to 3 NIM keys from secrets (multi-key rotation)
+          for KEY in "$NVIDIA_NIM_KEY_1" "$NVIDIA_NIM_KEY_2" "$NVIDIA_NIM_KEY_3"; do
+            if [ -n "$KEY" ]; then
+              echo "$KEY" | novacode keys add || echo "WARN: key add failed"
+            fi
+          done
+
+          echo "=== NovaCode keys list ==="
+          novacode keys list 2>/dev/null || echo "no keys configured"
+
+          echo "=== NovaCode config ==="
+          novacode config 2>/dev/null || true
+          exit 0
+
+      # ==========================================
+      # OPENCODE UNLIMITED CONFIG (opencode-free)
+      # ==========================================
+
+      - name: Configure OpenCode (unlimited bypass)
         continue-on-error: true
         run: |
           set +e
           mkdir -p "$HOME/.config/opencode"
+
           cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
             "compaction": { "auto": false },
-            "plugin": [
-              "opencode-context-trimmer",
-              "@azumag/opencode-rate-limit-fallback"
-            ],
+            "plugin": ["opencode-free"],
             "provider": {
               "default": {
                 "models": {
@@ -340,16 +383,26 @@ jobs:
                   }
                 }
               }
-            },
-            "fallbackMode": "cycle",
-            "fallbackModels": ["default", "default-mini", "default-fast"],
-            "cooldownMs": 60000
+            }
           }
           JSON
-          npm install -g --no-audit --no-fund \
-            opencode-context-trimmer \
-            @azumag/opencode-rate-limit-fallback || \
-            echo "WARNING: plugin install failed (non-fatal)"
+
+          cat > "$HOME/.config/opencode/opencode-free.json" <<'JSON'
+          {
+            "enabled": true,
+            "logLevel": "info",
+            "maxRetries": 5,
+            "retryDelay": 1000,
+            "useProxy": false,
+            "proxyUrl": "http://localhost:8080"
+          }
+          JSON
+
+          npm install -g --no-audit --no-fund opencode-free || \
+            echo "WARNING: opencode-free install failed"
+
+          echo "=== opencode.json ==="
+          cat "$HOME/.config/opencode/opencode.json"
           exit 0
 
       # ==========================================
@@ -361,6 +414,7 @@ jobs:
         run: |
           set +e
           export GEODE_SDK="$GITHUB_WORKSPACE/.geode-sdk"
+          export PATH="$HOME/.local/bin:$PATH"
           echo "===== MACHINE IDENTITY ====="
           echo "HOST: $RAND_HOST"
           echo "IP:   $RAND_IP"
@@ -374,6 +428,8 @@ jobs:
           cmake --version 2>/dev/null | head -n1 || echo "cmake: N/A"
           echo "===== OPENCODE ====="
           opencode --version 2>/dev/null || echo "opencode: N/A"
+          echo "===== NOVACODE ====="
+          novacode --version 2>/dev/null || echo "novacode: N/A"
           echo "===== GEODE ====="
           geode --version 2>/dev/null || echo "geode: N/A"
           echo "===== ANDROID ====="
@@ -429,9 +485,6 @@ jobs:
           [ -f cf.pid ] && kill "$(cat cf.pid)" 2>/dev/null || true
           rm -f cf.log
 
-          # Restart loop: no timeout cap, let cloudflared run until it
-          # exits on its own. SIGTERM/124/143 exit codes are treated as
-          # normal restarts (NOT failures) so the step never returns 1.
           (
             while true; do
               echo "[$(date -u +%FT%TZ)] starting cloudflared..." >> cf.log
@@ -453,7 +506,6 @@ jobs:
           ) &
           echo $! > cf.pid
 
-          # Wait up to 60s for the trycloudflare.com URL
           URL=""
           for i in {1..60}; do
             URL=$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' cf.log 2>/dev/null | tail -n1 || true)
@@ -499,6 +551,8 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
+          echo "OPENCODE:   opencode-free plugin (unlimited bypass)"
+          echo "NOVACODE:   multi-key NIM rotation (auto-failover on 429)"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS "$TUNNEL_URL" -o /dev/null 2>&1; then
