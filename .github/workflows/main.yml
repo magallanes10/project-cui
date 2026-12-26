@@ -138,11 +138,11 @@ jobs:
       - name: Install Node Packages
         run: |
           npm install -g --no-audit --no-fund \
-            @opencode/cli pnpm yarn bun \
+            @kilocode/cli pnpm yarn bun \
             typescript tsx nodemon
           node --version
           npm --version
-          opencode --version
+          kilo --version
           bun --version
           pnpm --version
 
@@ -333,8 +333,8 @@ jobs:
           rustc --version 2>/dev/null || echo "rustc: N/A"
           clang --version 2>/dev/null | head -n1 || echo "clang: N/A"
           cmake --version 2>/dev/null | head -n1 || echo "cmake: N/A"
-          echo "===== OPENCODE ====="
-          opencode --version 2>/dev/null || echo "opencode: N/A"
+          echo "===== KILO CODE ====="
+          kilo --version 2>/dev/null || echo "kilo: N/A"
           echo "===== GEODE ====="
           geode --version 2>/dev/null || echo "geode: N/A"
           echo "===== ANDROID ====="
@@ -456,6 +456,7 @@ jobs:
           echo "MAC:        $RAND_MAC"
           echo "ROTATE:     every ${ROTATE_INTERVAL}s"
           echo "SESSION:    ${SESSION_SECONDS}s (6h)"
+          echo "AI AGENT:   Kilo Code CLI"
           echo "=================================="
           for i in {1..30}; do
             if curl -fsS "$TUNNEL_URL" -o /dev/null 2>&1; then
@@ -464,6 +465,31 @@ jobs:
             fi
             sleep 2
           done
+
+      # ==========================================
+      # KILO CODE LOGIN (device code)
+      # ==========================================
+
+      - name: Kilo Code Login (device code)
+        continue-on-error: true
+        run: |
+          set +e
+          echo "=================================="
+          echo "KILO CODE ACCOUNT LOGIN"
+          echo "=================================="
+
+          timeout 30 kilo account login --device 2>&1 | tee /tmp/kilo_login.log || true
+
+          echo ""
+          echo "=================================="
+          echo "KUNG NAKIKITA MO ANG LINK AT CODE SA ITAAS:"
+          echo "1. Buksan ang verification URL sa browser (kahit anong device)"
+          echo "2. Mag-sign in gamit ang iyong Kilo account"
+          echo "3. Ilagay ang code"
+          echo "=================================="
+
+          grep -Eo 'https://[^ ]+' /tmp/kilo_login.log | tail -n1 || true
+          exit 0
 
       # ==========================================
       # KEEP-ALIVE 6 HOURS + ROTATE IDENTITY / 2 MIN
